@@ -55,6 +55,14 @@ impl Signature {
 		self.apply(module, addr, name)
 	}
 
+	/// every match, in address order, each with the treatment applied. for a
+	/// mask that is meant to hit several sites, so the caller checks the count.
+	pub fn find_all(&self, module: &Module, name: &'static str) -> Result<Vec<usize>> {
+		match_offsets(module.range(), &self.bytes)
+			.map(|hit| self.apply(module, module.range_start() + hit, name))
+			.collect()
+	}
+
 	fn apply(&self, module: &Module, addr: usize, name: &'static str) -> Result<usize> {
 		match self.treatment {
 			SignatureTreatment::NoOffset => Ok(addr),
@@ -117,23 +125,31 @@ pub fn parse_mask(mask: &str) -> Vec<Option<u8>> {
 /// finds the one place the mask matches. no match and two matches are both
 /// errors.
 fn unique_match(haystack: &[u8], sig: &[Option<u8>], name: &'static str) -> Result<usize> {
-	if sig.is_empty() || haystack.len() < sig.len() {
-		return Err(Error::NotFound(name));
+	let mut hits = match_offsets(haystack, sig);
+	let found = hits.next().ok_or(Error::NotFound(name))?;
+	match hits.next() {
+		Some(_) => Err(Error::Ambiguous(name)),
+		None => Ok(found),
 	}
-	let mut found: Option<usize> = None;
-	for start in 0..=haystack.len() - sig.len() {
-		let matches = sig
-			.iter()
-			.zip(&haystack[start..])
-			.all(|(want, got)| want.is_none_or(|b| b == *got));
-		if matches {
-			if found.is_some() {
-				return Err(Error::Ambiguous(name));
-			}
-			found = Some(start);
-		}
-	}
-	found.ok_or(Error::NotFound(name))
+}
+
+/// every offset where the mask matches. an empty mask matches nowhere.
+fn match_offsets<'a>(
+	haystack: &'a [u8],
+	sig: &'a [Option<u8>],
+) -> impl Iterator<Item = usize> + 'a {
+	let last = if sig.is_empty() {
+		None
+	} else {
+		haystack.len().checked_sub(sig.len())
+	};
+	last.into_iter().flat_map(move |last| {
+		(0..=last).filter(move |&start| {
+			sig.iter()
+				.zip(&haystack[start..])
+				.all(|(want, got)| want.is_none_or(|b| b == *got))
+		})
+	})
 }
 
 #[cfg(test)]
@@ -171,6 +187,22 @@ mod tests {
 		let hay = [0x00, 0x01, 0x02];
 		let sig = parse_mask("A1 A1");
 		assert_eq!(unique_match(&hay, &sig, "t"), Err(Error::NotFound("t")));
+	}
+
+	#[test]
+	fn find_all_returns_every_hit_in_order() {
+		let bytes: &'static [u8] = Box::leak(Box::new([0xA1, 0x00, 0x90, 0xA1, 0x00, 0xA1]));
+		let module = Module::from_parts(0, 0x400000, bytes);
+		let sig = Signature::new(SignatureTreatment::NoOffset, "A1 00");
+		assert_eq!(sig.find_all(&module, "t"), Ok(vec![0x400000, 0x400003]));
+	}
+
+	#[test]
+	fn find_all_with_no_hit_is_empty_not_an_error() {
+		let bytes: &'static [u8] = Box::leak(Box::new([0x00, 0x01]));
+		let module = Module::from_parts(0, 0x400000, bytes);
+		let sig = Signature::new(SignatureTreatment::NoOffset, "A1 00");
+		assert_eq!(sig.find_all(&module, "t"), Ok(vec![]));
 	}
 
 	#[test]
