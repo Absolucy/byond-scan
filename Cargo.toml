@@ -6,8 +6,6 @@ edition = "2024"
 license = "MPL-2.0"
 repository = "https://github.com/Absolucy/byond-scan"
 description = "Runtime signature + disassembly scanner for locating BYOND functions and globals without hardcoded offsets"
-publish = false
-# measured with `cargo msrv find`; the `msrv` CI job builds on exactly this
 rust-version = "1.88"
 
 [dependencies]
