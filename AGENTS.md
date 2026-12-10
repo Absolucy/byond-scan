@@ -72,14 +72,16 @@ instead of calling it verified.
 - **A mask must match exactly once.** `unique_match` returns `Ambiguous` on a
   second hit. Never make it return the first match.
 - **No module's bytes sit at the addresses it reports.** A `Module` from
-  `from_parts` holds file bytes. One from `Module::current()` holds a copy of
-  the loaded module, made once, with the writable sections (and on Windows the
-  PE headers) left as zeros. Either way the reported address is `range_start`.
+  `from_parts` holds file bytes. One from `Module::current()` holds clean bytes
+  read from BYOND's file on disk with load-time relocations applied to the live
+  base (falling back to a copy of live memory if the file cannot be read or
+  relocated), and the writable sections (and on Windows the PE headers) left as
+  zeros. Either way the reported address is `range_start`.
   Read through `module.range()` with an offset. Never dereference an address
   the scanner computed.
 - **Never make a slice over live BYOND memory.** BYOND writes its globals and
   hooks patch its code, and a `&[u8]` promises the compiler nobody does. That
-  is why `src/platform/` copies.
+  is why `src/platform/` reads from disk (or copies in the fallback).
 - **Modules leak.** They hold `'static` slices, and `Module::current()` leaks
   its copy of the module. That is fine for a module that lives as long as the
   process, which is every real use.

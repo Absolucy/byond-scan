@@ -16,11 +16,11 @@ pub use linux::{find_export, locate};
 
 pub(crate) struct LocatedModule {
 	pub base: usize,
-	/// the live address that `scan_range[0]` was copied from.
+	/// the live address that `scan_range[0]` stands for.
 	pub range_start: usize,
-	/// a copy of the module's bytes, never a slice over the live mapping.
-	/// BYOND rewrites its globals and hooks patch its code, and a shared slice
-	/// would be promising the compiler that neither ever happens.
+	/// clean module bytes read from disk and relocated to the live base, never
+	/// a slice over live memory. hooks patched into memory by earlier DLLs do
+	/// not show up here, and BYOND's own writes cannot race with scanning.
 	pub scan_range: &'static [u8],
 	pub executable_ranges: &'static [AddressRange],
 	pub writable_ranges: &'static [AddressRange],
