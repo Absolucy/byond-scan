@@ -25,7 +25,8 @@ unsafe extern "system" {
 /// from the file on disk, with base relocations applied to the live base.
 ///
 /// reading from disk keeps scans blind to detours another DLL already patched
-/// into memory. if the file cannot be read or relocated, falls back to copying
+/// into memory. if the file cannot be read or relocated, or is a different
+/// build from the one loaded, falls back to copying
 /// the loaded sections from live memory. either way, PE headers and writable
 /// sections are left as zeros.
 pub fn locate() -> Option<LocatedModule> {
@@ -39,15 +40,40 @@ pub fn locate() -> Option<LocatedModule> {
 fn locate_from_disk(base: usize) -> Option<LocatedModule> {
 	let path = module_file_path(base)?;
 	let file = std::fs::read(path).ok()?;
+	// a loaded DLL can still be renamed aside and replaced (an update, say),
+	// and then every byte we'd scan comes from the wrong build
+	if file_build_stamp(&file)? != live_build_stamp(base) {
+		return None;
+	}
 	build_pe_image(&file, base)
+}
+
+/// TimeDateStamp and SizeOfImage. the linker writes a new TimeDateStamp every
+/// link (a content hash under /Brepro), so a different build won't match both.
+fn file_build_stamp(file: &[u8]) -> Option<(u32, u32)> {
+	let nt = usize::try_from(read_i32(file, 0x3C)?).ok()?;
+	Some((read_u32(file, nt + 0x08)?, read_u32(file, nt + 0x50)?))
+}
+
+fn live_build_stamp(base: usize) -> (u32, u32) {
+	unsafe {
+		let nt = base + ((base + 0x3C) as *const i32).read_unaligned() as usize;
+		(
+			((nt + 0x08) as *const u32).read_unaligned(),
+			((nt + 0x50) as *const u32).read_unaligned(),
+		)
+	}
 }
 
 fn locate_from_memory(base: usize) -> Option<LocatedModule> {
 	unsafe {
+		// IMAGE_DOS_HEADER.e_lfanew, an i32 at +0x3C, points at the NT headers
 		let e_lfanew = ((base + 0x3C) as *const i32).read_unaligned();
 		let nt = base + e_lfanew as usize;
 		let section_count = ((nt + 0x06) as *const u16).read_unaligned() as usize;
 		let optional_size = ((nt + 0x14) as *const u16).read_unaligned() as usize;
+		// OptionalHeader starts 0x18 past the NT signature (4 sig + 0x14
+		// FileHeader), and SizeOfImage is at OptionalHeader +0x38, so NT +0x50
 		let len = ((nt + 0x50) as *const u32).read_unaligned() as usize;
 		if len == 0 {
 			return None;
@@ -71,6 +97,8 @@ fn locate_from_memory(base: usize) -> Option<LocatedModule> {
 				executable.push(range);
 			}
 			if characteristics & IMAGE_SCN_MEM_WRITE != 0 {
+				// left as zeros. BYOND can be writing these from another
+				// thread right now, so even copying them would be a race
 				writable.push(range);
 			} else if let Some(copy) = image.get_mut(virtual_address..) {
 				let len = size.min(copy.len());
@@ -203,7 +231,9 @@ fn build_pe_image(file: &[u8], base: usize) -> Option<LocatedModule> {
 				executable.push(range);
 			}
 			if section.characteristics & IMAGE_SCN_MEM_WRITE != 0 {
-				// left as zeros to match the old live snapshot contract
+				// left as zeros. the file only has their starting values, and
+				// the live fallback can't copy them without racing BYOND's
+				// writes, so neither path includes them
 				writable.push(range);
 			} else if let Some(dst) = image.get_mut(section.virtual_address..) {
 				let copy_len = section.raw_size.min(dst.len());

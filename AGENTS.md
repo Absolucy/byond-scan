@@ -75,7 +75,7 @@ instead of calling it verified.
   `from_parts` holds file bytes. One from `Module::current()` holds clean bytes
   read from BYOND's file on disk with load-time relocations applied to the live
   base (falling back to a copy of live memory if the file cannot be read or
-  relocated), and the writable sections (and on Windows the PE headers) left as
+  relocated, or is a different build from the one loaded), and the writable sections (and on Windows the PE headers) left as
   zeros. Either way the reported address is `range_start`.
   Read through `module.range()` with an offset. Never dereference an address
   the scanner computed.

@@ -3,7 +3,6 @@ use crate::{
 	error::{Error, Result},
 	module::Module,
 };
-
 /// what to do with a mask match to get an address out of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignatureTreatment {
@@ -133,23 +132,75 @@ fn unique_match(haystack: &[u8], sig: &[Option<u8>], name: &'static str) -> Resu
 	}
 }
 
+/// how many starting offsets get screened at once. 32 so one block's results
+/// fit in a `u32`.
+const LANES: usize = 32;
+
 /// every offset where the mask matches. an empty mask matches nowhere.
+///
+/// offsets get screened a block at a time on the mask's first and last
+/// literal bytes, and only the ones passing both get the full check. those
+/// two are as far apart as the mask allows, so it's rare for both to match by
+/// chance, and comparing a fixed-size block is a loop LLVM turns into SIMD.
+/// on libbyond 516.1687 with byond-catalog's 208 Linux masks that's ~17x
+/// faster than checking every offset, at the plain i686 SSE2 baseline.
 fn match_offsets<'a>(
 	haystack: &'a [u8],
 	sig: &'a [Option<u8>],
 ) -> impl Iterator<Item = usize> + 'a {
-	let last = if sig.is_empty() {
-		None
-	} else {
-		haystack.len().checked_sub(sig.len())
+	let starts = match haystack.len().checked_sub(sig.len()) {
+		Some(last) if !sig.is_empty() => last + 1,
+		_ => 0,
 	};
-	last.into_iter().flat_map(move |last| {
-		(0..=last).filter(move |&start| {
-			sig.iter()
-				.zip(&haystack[start..])
-				.all(|(want, got)| want.is_none_or(|b| b == *got))
-		})
+	let mut literals = sig.iter().enumerate().filter_map(|(i, b)| Some((i, (*b)?)));
+	let first = literals.next();
+	let ends = first.map(|first| (first, literals.next_back().unwrap_or(first)));
+	// the block whose lanes are in `bits`, and the next block to screen
+	let mut block = 0;
+	let mut next = 0;
+	let mut bits = 0u32;
+	std::iter::from_fn(move || {
+		loop {
+			while bits != 0 {
+				let start = block + bits.trailing_zeros() as usize;
+				bits &= bits - 1;
+				if start < starts
+					&& sig
+						.iter()
+						.zip(&haystack[start..])
+						.all(|(want, got)| want.is_none_or(|b| b == *got))
+				{
+					return Some(start);
+				}
+			}
+			if next >= starts {
+				return None;
+			}
+			block = next;
+			next += LANES;
+			// an all-wildcard mask, or a block too close to the end for a full
+			// read, just sends every lane to the full check
+			bits = ends
+				.and_then(|((first_at, first), (last_at, last))| {
+					let firsts = haystack[first_at + block..].first_chunk()?;
+					let lasts = haystack[last_at + block..].first_chunk()?;
+					Some(screen(firsts, lasts, first, last))
+				})
+				.unwrap_or(u32::MAX);
+		}
 	})
+}
+
+/// bit `j` is set when `firsts[j] == first` and `lasts[j] == last`.
+///
+/// an index loop on purpose: the same thing as a zip/enumerate/fold made the
+/// whole search ~40% slower, it doesn't vectorize as well.
+fn screen(firsts: &[u8; LANES], lasts: &[u8; LANES], first: u8, last: u8) -> u32 {
+	let mut bits = 0;
+	for j in 0..LANES {
+		bits |= u32::from((firsts[j] == first) & (lasts[j] == last)) << j;
+	}
+	bits
 }
 
 #[cfg(test)]
@@ -187,6 +238,41 @@ mod tests {
 		let hay = [0x00, 0x01, 0x02];
 		let sig = parse_mask("A1 A1");
 		assert_eq!(unique_match(&hay, &sig, "t"), Err(Error::NotFound("t")));
+	}
+
+	#[test]
+	fn find_all_sees_hits_in_full_blocks_and_the_short_tail() {
+		// 70 bytes: full blocks at 0 and 32, then a 6-byte tail that can't be
+		// screened and goes straight to the full check
+		let mut hay = [0u8; 70];
+		for at in [0, 31, 66] {
+			hay[at] = 0xAA;
+			hay[at + 2] = 0xBB;
+		}
+		let bytes: &'static [u8] = Box::leak(Box::new(hay));
+		let module = Module::from_parts(0, 0, bytes);
+		let sig = Signature::new(SignatureTreatment::NoOffset, "AA ?? BB ??");
+		assert_eq!(sig.find_all(&module, "t"), Ok(vec![0, 31, 66]));
+	}
+
+	#[test]
+	fn leading_wildcards_cannot_reach_before_the_haystack() {
+		let sig = parse_mask("?? ?? AA");
+		assert_eq!(
+			unique_match(&[0xAA, 0x00, 0x00], &sig, "t"),
+			Err(Error::NotFound("t"))
+		);
+		assert_eq!(unique_match(&[0x00, 0x00, 0xAA], &sig, "t"), Ok(0));
+	}
+
+	#[test]
+	fn all_wildcard_mask_matches_everywhere() {
+		let sig = parse_mask("?? ??");
+		assert_eq!(unique_match(&[1, 2], &sig, "t"), Ok(0));
+		assert_eq!(
+			unique_match(&[1, 2, 3], &sig, "t"),
+			Err(Error::Ambiguous("t"))
+		);
 	}
 
 	#[test]

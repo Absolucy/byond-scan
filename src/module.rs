@@ -72,9 +72,10 @@ impl Module {
 	/// the bytes it scans are read from BYOND's file on disk on the first call
 	/// that finds BYOND, with load-time relocations applied to the live base,
 	/// falling back to a copy of live memory if the file cannot be read or
-	/// relocated. hooks already patched into live memory by another DLL do not
-	/// affect scanning on the disk path. later calls hand back that same
-	/// module, so the snapshot is only built once.
+	/// relocated, or is a different build from the one loaded. hooks already
+	/// patched into live memory by another DLL do not affect scanning on the
+	/// disk path. later calls hand back that same module, so the snapshot is
+	/// only built once.
 	pub fn current() -> Result<Self> {
 		static CURRENT: OnceLock<Module> = OnceLock::new();
 		if let Some(module) = CURRENT.get() {

@@ -42,8 +42,9 @@ const R_386_TLS_TPOFF: u8 = 14;
 /// the file on disk, with dynamic text relocations applied to the live mapping.
 ///
 /// reading from disk keeps scans blind to detours another library already
-/// patched into memory. if the file cannot be read or relocated, falls back to
-/// copying the loaded executable segment from live memory.
+/// patched into memory. if the file cannot be read or relocated, or is a
+/// different build from the one loaded, falls back to copying the loaded
+/// executable segment from live memory.
 pub fn locate() -> Option<LocatedModule> {
 	let seg = find_segment()?;
 	let scan_range = locate_from_disk(&seg).unwrap_or_else(|| {
@@ -64,7 +65,7 @@ pub fn locate() -> Option<LocatedModule> {
 fn locate_from_disk(seg: &Segment) -> Option<Vec<u8>> {
 	let file = read_module_file(seg)?;
 	let mut resolver = LiveResolver::new(seg.path.clone(), seg.tls_modid, seg.tls_data);
-	build_elf_exec_segment(&file, seg.base, &mut resolver)
+	build_elf_exec_segment(&file, &seg.loads, seg.base, &mut resolver)
 }
 
 pub fn find_export(sym: &CStr) -> *const c_void {
@@ -77,6 +78,7 @@ struct Segment {
 	exec_range: AddressRange,
 	executable_ranges: &'static [AddressRange],
 	writable_ranges: &'static [AddressRange],
+	loads: Vec<LoadSegment>,
 	path: CString,
 	tls_modid: usize,
 	tls_data: *mut c_void,
@@ -102,6 +104,16 @@ extern "C" fn phdr_cb(info: *mut libc::dl_phdr_info, size: usize, data: *mut c_v
 			.filter(|p| p.p_type == libc::PT_LOAD && p.p_flags & libc::PF_W != 0)
 			.map(|p| AddressRange::new(base + p.p_vaddr as usize, p.p_memsz as usize))
 			.collect();
+		let loads = headers
+			.iter()
+			.filter(|p| p.p_type == libc::PT_LOAD)
+			.map(|p| LoadSegment {
+				offset: p.p_offset as usize,
+				vaddr: p.p_vaddr as usize,
+				filesz: p.p_filesz as usize,
+				memsz: p.p_memsz as usize,
+			})
+			.collect();
 		let has_tls_modid =
 			size >= offset_of!(libc::dl_phdr_info, dlpi_tls_modid) + size_of::<usize>();
 		let has_tls_data =
@@ -114,6 +126,7 @@ extern "C" fn phdr_cb(info: *mut libc::dl_phdr_info, size: usize, data: *mut c_v
 				exec_range,
 				executable_ranges: Box::leak(executable.into_boxed_slice()),
 				writable_ranges: Box::leak(writable.into_boxed_slice()),
+				loads,
 				path: name.to_owned(),
 				tls_modid: if has_tls_modid {
 					info.dlpi_tls_modid
@@ -287,6 +300,7 @@ fn thread_pointer() -> Option<usize> {
 	None
 }
 
+#[derive(Debug, PartialEq)]
 struct LoadSegment {
 	offset: usize,
 	vaddr: usize,
@@ -319,6 +333,7 @@ fn vaddr_to_offset(loads: &[LoadSegment], vaddr: usize) -> Option<usize> {
 
 fn build_elf_exec_segment(
 	file: &[u8],
+	live_loads: &[LoadSegment],
 	base: usize,
 	resolver: &mut dyn RelocResolver,
 ) -> Option<Vec<u8>> {
@@ -362,6 +377,14 @@ fn build_elf_exec_segment(
 		} else if p_type == PT_DYNAMIC {
 			dynamic = Some((p_offset, p_filesz));
 		}
+	}
+
+	// the path can point at a newer libbyond than the one mapped (an update
+	// replaced it while the server ran), and then every byte we'd scan is from
+	// the wrong build. a different build would need every segment to come out
+	// the exact same size to get past this
+	if loads != live_loads {
+		return None;
 	}
 
 	let exec = exec?;
@@ -446,6 +469,12 @@ fn build_elf_exec_segment(
 			R_386_NONE => continue,
 			R_386_RELATIVE => (base as u32).wrapping_add(addend),
 			R_386_TLS_TPOFF => {
+				// only offsets into libbyond's own TLS block are handled. a
+				// named symbol can live in another module's block, so leave
+				// that to the live copy. 516.1687 has none
+				if sym_idx != 0 {
+					return None;
+				}
 				let tpoff = resolver.tls_tpoff()?;
 				addend.wrapping_add(tpoff as u32)
 			}
@@ -556,9 +585,9 @@ fn resolve_elf_symbol(
 #[cfg(test)]
 mod tests {
 	use super::{
-		DT_NULL, DT_REL, DT_RELSZ, DT_STRTAB, DT_SYMTAB, ELFCLASS32, ELFDATA2LSB, ELFMAG, PF_X,
-		PT_DYNAMIC, PT_LOAD, R_386_32, R_386_PC32, R_386_RELATIVE, R_386_TLS_TPOFF, RelocResolver,
-		build_elf_exec_segment,
+		DT_NULL, DT_REL, DT_RELSZ, DT_STRTAB, DT_SYMTAB, ELFCLASS32, ELFDATA2LSB, ELFMAG,
+		LoadSegment, PF_X, PT_DYNAMIC, PT_LOAD, R_386_32, R_386_PC32, R_386_RELATIVE,
+		R_386_TLS_TPOFF, RelocResolver, build_elf_exec_segment,
 	};
 	use std::ffi::CStr;
 
@@ -577,8 +606,24 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn elf_relocations_apply_relative_32_pc32_and_tls() {
+	fn minimal_elf_loads() -> Vec<LoadSegment> {
+		vec![
+			LoadSegment {
+				offset: 0,
+				vaddr: 0,
+				filesz: 0x1000,
+				memsz: 0x1000,
+			},
+			LoadSegment {
+				offset: 0x1000,
+				vaddr: 0x1000,
+				filesz: 0x20,
+				memsz: 0x20,
+			},
+		]
+	}
+
+	fn minimal_elf() -> Vec<u8> {
 		let mut file = vec![0u8; 0x2000];
 		// ELF32 header
 		file[0..4].copy_from_slice(ELFMAG);
@@ -641,13 +686,22 @@ mod tests {
 		file[0x1004..0x1008].copy_from_slice(&0x0000_0004u32.to_le_bytes()); // R_386_32
 		file[0x1008..0x100C].copy_from_slice(&0xFFFF_FFFCu32.to_le_bytes()); // R_386_PC32 (-4)
 		file[0x100C..0x1010].copy_from_slice(&0x0000_0008u32.to_le_bytes()); // TLS_TPOFF
+		file
+	}
 
-		let base = 0xF000_0000usize;
-		let mut resolver = FakeResolver {
+	fn fake_resolver() -> FakeResolver {
+		FakeResolver {
 			ext_addr: 0xF500_0000,
 			tpoff: -0x100,
-		};
-		let out = build_elf_exec_segment(&file, base, &mut resolver).expect("valid minimal ELF32");
+		}
+	}
+
+	#[test]
+	fn elf_relocations_apply_relative_32_pc32_and_tls() {
+		let file = minimal_elf();
+		let base = 0xF000_0000usize;
+		let out = build_elf_exec_segment(&file, &minimal_elf_loads(), base, &mut fake_resolver())
+			.expect("valid minimal ELF32");
 
 		let got = |off: usize| u32::from_le_bytes(out[off..off + 4].try_into().unwrap());
 		assert_eq!(got(0x00), 0xF000_0123);
@@ -655,5 +709,17 @@ mod tests {
 		// S + A - P = 0xF500_0000 + (-4) - (0xF000_0000 + 0x1008) = 0x04FF_EFF4
 		assert_eq!(got(0x08), 0x04FF_EFF4);
 		assert_eq!(got(0x0C), 0xFFFF_FF08);
+	}
+
+	#[test]
+	fn elf_from_a_different_build_is_refused() {
+		let file = minimal_elf();
+		let mut live = minimal_elf_loads();
+		live[1].filesz += 0x10;
+		live[1].memsz += 0x10;
+		assert_eq!(
+			build_elf_exec_segment(&file, &live, 0xF000_0000, &mut fake_resolver()),
+			None
+		);
 	}
 }
